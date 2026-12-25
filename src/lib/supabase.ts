@@ -100,11 +100,52 @@ export async function uploadDocument(
   return { url: data.publicUrl, fileName: file.name, fileSize: file.size };
 }
 
+// A request can hang when a phone sleeps. Give up on it, so that the next sync
+// can start. A full load gets more time, because a room can be large.
+const IDS_TIMEOUT_MS = 15_000;
+const LOAD_TIMEOUT_MS = 60_000;
+
 /** Load one room's pastes. The DB returns rows only for the exact room code. */
 export async function fetchRoomPastes(roomCode: string): Promise<Paste[]> {
-  const { data, error } = await supabase.rpc('get_pastes', { room: roomCode });
+  const { data, error } = await supabase
+    .rpc('get_pastes', { room: roomCode })
+    .abortSignal(AbortSignal.timeout(LOAD_TIMEOUT_MS));
   if (error) throw error;
   return (data ?? []) as Paste[];
+}
+
+// Above this many missing pastes, load the whole room. Each id adds about 40
+// characters to the request URL.
+const MAX_MISSING_IDS = 50;
+
+/**
+ * Bring a list this device already has up to date. Pastes never change after
+ * they are added, so ask for the ids first and load only the missing pastes.
+ */
+export async function syncRoomPastes(roomCode: string, have: Paste[]): Promise<Paste[]> {
+  if (have.length === 0) return fetchRoomPastes(roomCode);
+
+  const { data, error } = await supabase
+    .rpc('get_pastes', { room: roomCode })
+    .select('id')
+    .abortSignal(AbortSignal.timeout(IDS_TIMEOUT_MS));
+  if (error) throw error;
+  const ids = ((data ?? []) as { id: string }[]).map((row) => row.id);
+
+  const byId = new Map(have.map((p) => [p.id, p]));
+  const missing = ids.filter((id) => !byId.has(id));
+  if (missing.length > MAX_MISSING_IDS) return fetchRoomPastes(roomCode);
+  if (missing.length > 0) {
+    const { data: added, error: addedError } = await supabase
+      .rpc('get_pastes', { room: roomCode })
+      .in('id', missing)
+      .abortSignal(AbortSignal.timeout(LOAD_TIMEOUT_MS));
+    if (addedError) throw addedError;
+    for (const paste of (added ?? []) as Paste[]) byId.set(paste.id, paste);
+  }
+
+  // Keep the server's order, and drop pastes that are gone.
+  return ids.flatMap((id) => byId.get(id) ?? []);
 }
 
 /**
