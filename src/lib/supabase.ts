@@ -100,9 +100,16 @@ export async function uploadDocument(
   return { url: data.publicUrl, fileName: file.name, fileSize: file.size };
 }
 
+// A request can hang when a phone sleeps. Give up on it, so that the next sync
+// can start. A full load gets more time, because a room can be large.
+const IDS_TIMEOUT_MS = 15_000;
+const LOAD_TIMEOUT_MS = 60_000;
+
 /** Load one room's pastes. The DB returns rows only for the exact room code. */
 export async function fetchRoomPastes(roomCode: string): Promise<Paste[]> {
-  const { data, error } = await supabase.rpc('get_pastes', { room: roomCode });
+  const { data, error } = await supabase
+    .rpc('get_pastes', { room: roomCode })
+    .abortSignal(AbortSignal.timeout(LOAD_TIMEOUT_MS));
   if (error) throw error;
   return (data ?? []) as Paste[];
 }
@@ -118,7 +125,10 @@ const MAX_MISSING_IDS = 50;
 export async function syncRoomPastes(roomCode: string, have: Paste[]): Promise<Paste[]> {
   if (have.length === 0) return fetchRoomPastes(roomCode);
 
-  const { data, error } = await supabase.rpc('get_pastes', { room: roomCode }).select('id');
+  const { data, error } = await supabase
+    .rpc('get_pastes', { room: roomCode })
+    .select('id')
+    .abortSignal(AbortSignal.timeout(IDS_TIMEOUT_MS));
   if (error) throw error;
   const ids = ((data ?? []) as { id: string }[]).map((row) => row.id);
 
@@ -128,7 +138,8 @@ export async function syncRoomPastes(roomCode: string, have: Paste[]): Promise<P
   if (missing.length > 0) {
     const { data: added, error: addedError } = await supabase
       .rpc('get_pastes', { room: roomCode })
-      .in('id', missing);
+      .in('id', missing)
+      .abortSignal(AbortSignal.timeout(LOAD_TIMEOUT_MS));
     if (addedError) throw addedError;
     for (const paste of (added ?? []) as Paste[]) byId.set(paste.id, paste);
   }

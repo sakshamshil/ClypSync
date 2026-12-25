@@ -194,6 +194,7 @@ export function ClipboardView({ space, spaces, onSwitch, onAdd, onRename, onLeav
             return [...arrived, ...kept];
           });
           loaded = true;
+          setError(null);
         } catch (err) {
           // A failed refresh must not hide the pastes already on screen.
           if (!loaded) setError('Failed to load pastes');
