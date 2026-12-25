@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useRef, useState, useCallback } from 'react';
 import { Trash2, Download } from 'lucide-react';
 import {
   DropdownMenu,
@@ -26,7 +26,7 @@ import {
 } from '@/components/ui/alert-dialog';
 import { PasteInput } from './PasteInput';
 import { PasteList } from './PasteList';
-import { supabase, fetchRoomPastes, deletePastes } from '@/lib/supabase';
+import { supabase, syncRoomPastes, deletePastes } from '@/lib/supabase';
 import { APP_NAME } from '@/lib/constants';
 import { SpaceSwitcher } from './SpaceSwitcher';
 import type { Space } from '@/lib/spaces';
@@ -61,17 +61,12 @@ export function ClipboardView({ space, spaces, onSwitch, onAdd, onRename, onLeav
     }
   }, []);
 
-  // Fetch pastes
-  const fetchPastes = useCallback(async () => {
-    try {
-      setPastes(await fetchRoomPastes(pin));
-    } catch (err) {
-      setError('Failed to load pastes');
-      console.error(err);
-    } finally {
-      setLoading(false);
-    }
-  }, [pin]);
+  // The ref always holds the newest list, so a sync can read it between renders.
+  const pastesRef = useRef<Paste[]>([]);
+  const updatePastes = useCallback((change: (list: Paste[]) => Paste[]) => {
+    pastesRef.current = change(pastesRef.current);
+    setPastes(pastesRef.current);
+  }, []);
 
   // Add new paste
   const addPaste = async (
@@ -110,7 +105,7 @@ export function ClipboardView({ space, spaces, onSwitch, onAdd, onRename, onLeav
       const { error: deleteError } = await deletePastes(pin, [id]);
       if (deleteError) throw new Error(deleteError);
 
-      setPastes((prev) => prev.filter((p) => p.id !== id)); // Update UI immediately
+      updatePastes((prev) => prev.filter((p) => p.id !== id)); // Update UI immediately
       toast.success('Paste deleted');
     } catch {
       toast.error('Failed to delete paste');
@@ -123,7 +118,7 @@ export function ClipboardView({ space, spaces, onSwitch, onAdd, onRename, onLeav
       const { error: deleteError } = await deletePastes(pin);
       if (deleteError) throw new Error(deleteError);
 
-      setPastes([]); // Update UI immediately
+      updatePastes(() => []); // Update UI immediately
       toast.success('All pastes cleared!');
     } catch {
       toast.error('Failed to clear pastes');
@@ -172,7 +167,45 @@ export function ClipboardView({ space, spaces, onSwitch, onAdd, onRename, onLeav
 
   // Setup real-time subscription
   useEffect(() => {
-    fetchPastes();
+    let loaded = false;
+    let running = false;
+    let again = false;
+
+    // One sync at a time. Calls that arrive while one runs (a wake-up can fire
+    // visible, online and SUBSCRIBED together) share one more run after it.
+    const sync = async () => {
+      if (running) {
+        again = true;
+        return;
+      }
+      running = true;
+      do {
+        again = false;
+        const before = pastesRef.current;
+        try {
+          const synced = await syncRoomPastes(pin, before);
+          const had = new Set(before.map((p) => p.id));
+          const got = new Set(synced.map((p) => p.id));
+          updatePastes((now) => {
+            const current = new Set(now.map((p) => p.id));
+            // Keep live changes that came in while the sync ran.
+            const arrived = now.filter((p) => !had.has(p.id) && !got.has(p.id));
+            const kept = synced.filter((p) => !had.has(p.id) || current.has(p.id));
+            return [...arrived, ...kept];
+          });
+          loaded = true;
+        } catch (err) {
+          // A failed refresh must not hide the pastes already on screen.
+          if (!loaded) setError('Failed to load pastes');
+          console.error(err);
+        } finally {
+          setLoading(false);
+        }
+      } while (again);
+      running = false;
+    };
+
+    sync();
 
     const channel = supabase
       .channel(`room:${pin}`)
@@ -180,18 +213,18 @@ export function ClipboardView({ space, spaces, onSwitch, onAdd, onRename, onLeav
       // know the code can join this topic.
       .on('broadcast', { event: 'insert' }, ({ payload }) => {
         const paste = payload as Paste;
-        setPastes((prev) => (prev.some((p) => p.id === paste.id) ? prev : [paste, ...prev]));
+        updatePastes((prev) => (prev.some((p) => p.id === paste.id) ? prev : [paste, ...prev]));
       })
       .on('broadcast', { event: 'delete' }, ({ payload }) => {
         const { id } = payload as { id: string };
-        setPastes((prev) => prev.filter((p) => p.id !== id));
+        updatePastes((prev) => prev.filter((p) => p.id !== id));
       })
       .subscribe((status) => {
         // Re-sync on every (re)connect, so pastes missed while the
         // socket was down (sleep, backgrounded tab, network drop) show up
         // without a manual refresh.
         if (status === 'SUBSCRIBED') {
-          fetchPastes();
+          sync();
         }
       });
 
@@ -199,7 +232,7 @@ export function ClipboardView({ space, spaces, onSwitch, onAdd, onRename, onLeav
     // backgrounded and don't reconnect promptly on their own.
     const handleReconnectCheck = () => {
       if (document.visibilityState === 'visible') {
-        fetchPastes();
+        sync();
       }
     };
     document.addEventListener('visibilitychange', handleReconnectCheck);
@@ -210,7 +243,7 @@ export function ClipboardView({ space, spaces, onSwitch, onAdd, onRename, onLeav
       window.removeEventListener('online', handleReconnectCheck);
       supabase.removeChannel(channel);
     };
-  }, [pin, fetchPastes]);
+  }, [pin, updatePastes]);
 
   if (error) {
     return (
